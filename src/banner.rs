@@ -16,7 +16,7 @@ const TITLE: &str = r#" ____  _   _ _____ _     ____   ____    _    _   _
 
 const INFO: &str = r#"________________________________________
 : stateless SYN scanning, for the duel :
-: v1.0 - @hacktivist1337 :
+: v2.0 - @hacktivist1337 :
 ----------------------------------------"#;
 
 /// Printed to stderr, like every other banner/diagnostic line this tool

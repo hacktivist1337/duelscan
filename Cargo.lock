@@ -55,7 +55,7 @@ checksum = "97af0562545a7d7f3d9222fcf909963bec36dcb502afaacab98c6ffac8da47ce"
 
 [[package]]
 name = "duelscan"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "colorful",
  "libc",

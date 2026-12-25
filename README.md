@@ -1,6 +1,6 @@
 # duelscan
 
-**v1.0** — @hacktivist1337
+**v2.0** — @hacktivist1337
 
 A high-throughput port scanner written in Rust. Uses masscan/zmap-style
 stateless SYN scanning when run as root (or with `CAP_NET_RAW`), and falls
