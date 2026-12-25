@@ -29,7 +29,7 @@ cargo build --release --locked
 
 Fast path (SYN scan) needs root or `CAP_NET_RAW`:
 ```bash
-sudo ./target/release/duelscan -list scope.txt -ports 1-65535
+sudo ./target/release/duelscan -host scope.txt -ports 1-65535
 # or grant the capability directly:
 sudo setcap cap_net_raw+ep ./target/release/duelscan
 ```
@@ -37,17 +37,16 @@ sudo setcap cap_net_raw+ep ./target/release/duelscan
 ## Usage
 
 ```
-duelscan [-list targets.txt] -ports <spec> [options]
+duelscan [-host domain|ip|cidr|target.txt] -ports <spec> [options]
 cat targets.txt | duelscan -ports <spec> [options]
 ```
 
 | Flag                | Description                                                        |
 |---------------------|----------------------------------------------------------------------|
-| `-list`             | Target file, or a single host/IP.                                   |
+| `-host`             | Target IP, CIDR, domain, or file path.                              |
 | `-ports`            | `80,443,8080` or `1-65535` or mixed (default: `1-1000`).            |
-| `-cidr`             | CIDR range, or a file with one CIDR per line.                       |
 | `-silent`           | Only print result lines, no banner/stats.                           |
-| `-o`                | Also write results to a file.                                       |
+| `-output`           | Also write results to a file.                                       |
 | `-threads`          | Parallelism — default: 4 (SYN mode) / 4000 (connect-scan).          |
 | `-rate`             | SYN packets/sec cap (default: 2000).                                |
 | `-timeout`          | Response/grace timeout, ms (default: 1500).                         |
@@ -57,25 +56,29 @@ cat targets.txt | duelscan -ports <spec> [options]
 | `-decoy-threshold`  | Open-port count that triggers it (default: 50).                     |
 | `-decoy-rate`       | Rescan rate for flagged targets (default: 1000).                    |
 
-If `-list` is omitted, targets are read from stdin when piped (it won't
+If `-host` is omitted, targets are read from stdin when piped (it won't
 block waiting on an interactive terminal).
 
 ## Target input
 
-`-list` and `-cidr` each accept either a literal value or a file path:
+`-host` accepts a single target or a file path:
 ```
--list hackerone.com     # single target
--list targets.txt       # one target per line
--cidr 192.168.0.0/24    # single range
--cidr ranges.txt        # one CIDR per line
+-host example.com          # domain
+-host 192.168.1.1          # single IP
+-host 192.168.1.1/24       # CIDR range (every address in the block)
+-host /path/targets.txt    # file, one target per line
 ```
 
-List lines are cleaned automatically — markdown links, `http(s)://`
-prefixes, paths, and `*.` wildcards are stripped down to a bare host/IP:
+A file (or stdin) can mix domains, IPs and CIDR ranges. Entries are cleaned
+automatically — markdown links, `http://` / `https://` (and other `scheme://`)
+prefixes, paths, ports and `*.` wildcards are stripped down to a bare host/IP.
+A CIDR suffix such as `/24` after an IPv4 address is kept, even behind a
+scheme (`https://192.168.1.1/24` scans the whole range):
 ```
 example.com
 [www.sub.example.com](https://www.sub.example.com)
 192.168.50.5
+10.0.0.0/28
 https://api.example.com/v1/path
 *.wild.example.com
 ```
@@ -130,7 +133,8 @@ Requeued targets are rescanned at `-decoy-rate` (default 1000, separate
 from `-rate`). If a target passes this time, its results are reported
 normally. If it's still above the threshold, it's reported as `FAILED`
 and its name (only) is written to `failed_ports.txt` for manual follow-up
-at an even lower rate.
+at an even lower rate. The file is created in the same directory as the
+`-output` file, or in the current directory if `-output` is not given.
 
 ## Limitations
 

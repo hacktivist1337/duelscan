@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufWriter, IsTerminal, Write};
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use decoy::DecoyTracker;
 use stats::ScanStats;
 use synscan::IpOutcome;
-use targets::Target;
+use targets::{HostEntry, Target};
 
 // Per-engine defaults for -threads when the user doesn't pass it. These live
 // on genuinely different scales: a SYN TX thread is a long-lived raw socket
@@ -33,21 +33,28 @@ const DEFAULT_RESOLVER_THREADS: usize = 200;
 const FD_SAFETY_MARGIN: u64 = 100; // stdio, listener fds, etc.
 const FAILED_PORTS_FILE: &str = "failed_ports.txt";
 
+/// failed_ports.txt goes next to the -output file; without -output it goes
+/// in the current working directory.
+fn failed_ports_path(output: Option<&str>) -> PathBuf {
+    match output {
+        Some(path) => Path::new(path).with_file_name(FAILED_PORTS_FILE),
+        None => PathBuf::from(FAILED_PORTS_FILE),
+    }
+}
+
 fn eprintln_err(msg: impl std::fmt::Display) -> ! {
     eprintln!("error: {}", msg);
     exit(1);
 }
 
-/// Resolves -list: if it names an existing file, read its lines as before.
-/// If it's not a file (or -list wasn't given), fall back to stdin, UNLESS
-/// the value given isn't a path at all - in which case treat the value
-/// itself as the one target ("-list hackerone.com" with no such file in the
-/// current directory just scans that one host).
+/// Resolves -host: if it names an existing file, read its lines; otherwise
+/// the value itself is the one target (domain, IP or CIDR). Without -host,
+/// targets are read from stdin when it is piped.
 fn read_raw_lines(cfg: &cli::Config) -> Vec<String> {
-    if let Some(value) = &cfg.list {
+    if let Some(value) = &cfg.host {
         if Path::new(value).is_file() {
             let f = File::open(value)
-                .unwrap_or_else(|e| eprintln_err(format!("cannot open -list '{}': {}", value, e)));
+                .unwrap_or_else(|e| eprintln_err(format!("cannot open -host file '{}': {}", value, e)));
             return io::BufReader::new(f)
                 .lines()
                 .filter_map(|l| l.ok())
@@ -59,10 +66,10 @@ fn read_raw_lines(cfg: &cli::Config) -> Vec<String> {
     }
 
     if !io::stdin().is_terminal() {
-        // No -list given, and stdin is piped/redirected (not an interactive
+        // No -host given, and stdin is piped/redirected (not an interactive
         // terminal with nothing coming): read targets from it. If stdin IS a
         // terminal, we deliberately do NOT block waiting for input - the
-        // caller is expected to be using -cidr alone in that case.
+        // "no targets" error in main() is reported instead.
         return io::stdin().lock().lines().filter_map(|l| l.ok()).collect();
     }
 
@@ -77,7 +84,7 @@ struct OutputSink {
 impl OutputSink {
     fn new(cfg: &cli::Config) -> Self {
         let file = cfg.output.as_ref().map(|path| {
-            let f = File::create(path).unwrap_or_else(|e| eprintln_err(format!("cannot create -o '{}': {}", path, e)));
+            let f = File::create(path).unwrap_or_else(|e| eprintln_err(format!("cannot create -output '{}': {}", path, e)));
             BufWriter::new(f)
         });
         OutputSink { silent: cfg.silent, file }
@@ -233,18 +240,23 @@ fn main() {
     let start = Instant::now();
 
     let raw_lines = read_raw_lines(&cfg);
-    let mut host_strings: Vec<String> = raw_lines
-        .iter()
-        .filter_map(|l| targets::clean_line(l))
-        .collect();
+    let mut host_strings: Vec<String> = Vec::new();
+    let mut cidrs: Vec<String> = Vec::new();
+    for line in &raw_lines {
+        match targets::parse_target(line) {
+            Some(HostEntry::Host(h)) => host_strings.push(h),
+            Some(HostEntry::Cidr(c)) => cidrs.push(c),
+            None => {}
+        }
+    }
 
-    if host_strings.is_empty() && cfg.cidr.is_none() {
-        eprintln_err("no targets given (empty -list/stdin and no -cidr)");
+    if host_strings.is_empty() && cidrs.is_empty() {
+        eprintln_err("no targets given (use -host or pipe targets via stdin)");
     }
 
     out.banner(&format!(
         "duelscan: {} raw target line(s) parsed, resolving...",
-        host_strings.len()
+        host_strings.len() + cidrs.len()
     ));
 
     let resolver_threads = cfg.threads.unwrap_or(DEFAULT_RESOLVER_THREADS).min(512).max(16);
@@ -256,12 +268,12 @@ fn main() {
         Vec<Ipv4Addr>,
     ) = targets::resolve_all(host_strings, resolver_threads);
 
-    if let Some(cidr) = &cfg.cidr {
-        // -cidr accepts either a literal CIDR ("192.168.0.0/24") or a path
-        // to a file listing many, one per line.
-        let cidr_ips = targets::resolve_cidr_arg(cidr).unwrap_or_else(|e| eprintln_err(e));
-        let cidr_targets = targets::ips_as_targets(cidr_ips);
-        for t in cidr_targets {
+    if !cidrs.is_empty() {
+        let mut cidr_ips: Vec<Ipv4Addr> = Vec::new();
+        for cidr in &cidrs {
+            cidr_ips.extend(targets::expand_cidr(cidr).unwrap_or_else(|e| eprintln_err(e)));
+        }
+        for t in targets::ips_as_targets(cidr_ips) {
             let idx = all_targets.len();
             ip_to_targets.entry(t.ip).or_default().push(idx);
             all_targets.push(t);
@@ -395,7 +407,8 @@ fn main() {
                 ));
             }
 
-            match File::create(FAILED_PORTS_FILE) {
+            let failed_path = failed_ports_path(cfg.output.as_deref());
+            match File::create(&failed_path) {
                 Ok(f) => {
                     let mut w = BufWriter::new(f);
                     for name in &failed_names {
@@ -406,7 +419,8 @@ fn main() {
                 Err(e) => {
                     out.banner(&format!(
                         "duelscan: could not write {}: {}",
-                        FAILED_PORTS_FILE, e
+                        failed_path.display(),
+                        e
                     ));
                 }
             }

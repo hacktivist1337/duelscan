@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, ToSocketAddrs};
-use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -11,6 +10,52 @@ use std::thread;
 pub struct Target {
     pub display: String,
     pub ip: Ipv4Addr,
+}
+
+/// Removes any leading "scheme://" (http, https, ...; case-insensitive).
+/// Only the prefix is touched, so a CIDR suffix such as "/24" survives.
+fn strip_scheme(mut s: &str) -> &str {
+    while let Some((scheme, rest)) = s.split_once("://") {
+        let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if !is_scheme {
+            break;
+        }
+        s = rest;
+    }
+    s
+}
+
+/// One -host entry (the literal argument, or one line of a file/stdin).
+#[derive(Debug, PartialEq)]
+pub enum HostEntry {
+    /// A bare hostname or IPv4 address.
+    Host(String),
+    /// An "a.b.c.d/prefix" block, still to be expanded.
+    Cidr(String),
+}
+
+/// Classifies one raw entry. CIDR must be detected BEFORE clean_line(),
+/// which cuts at '/' to drop URL paths and would turn "192.168.0.0/24" into
+/// "192.168.0.0". Only "<IPv4>/<digits>" counts as CIDR; anything else
+/// containing '/' is treated as a URL path.
+pub fn parse_target(raw: &str) -> Option<HostEntry> {
+    // Some Windows editors put an invisible UTF-8 BOM at the start of a file.
+    let raw = raw.trim_start_matches('\u{feff}');
+    // The first whitespace-separated word, so "10.0.0.0/24  # office" works.
+    let word = raw.split_whitespace().next()?;
+    let word = strip_scheme(word);
+    if let Some((base, prefix)) = word.split_once('/') {
+        if base.parse::<Ipv4Addr>().is_ok()
+            && !prefix.is_empty()
+            && prefix.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(HostEntry::Cidr(word.to_string()));
+        }
+    }
+    clean_line(raw).map(HostEntry::Host)
 }
 
 /// Cleans up one raw line from scope.txt into a bare host/IP string.
@@ -39,9 +84,7 @@ pub fn clean_line(raw: &str) -> Option<String> {
     }
 
     // Strip scheme.
-    let s = s
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
+    let s = strip_scheme(s);
 
     // Strip path/query/fragment and any trailing punctuation markdown left behind.
     let s = s
@@ -59,7 +102,9 @@ pub fn clean_line(raw: &str) -> Option<String> {
     if s.is_empty() {
         None
     } else {
-        Some(s.to_string())
+        // Hostnames are case-insensitive: lowercase so that later dedup
+        // treats "Sub.example.com" and "sub.example.com" as one target.
+        Some(s.to_ascii_lowercase())
     }
 }
 
@@ -139,41 +184,6 @@ pub fn expand_cidr(cidr: &str) -> Result<Vec<Ipv4Addr>, String> {
     Ok(out)
 }
 
-/// Bare whitespace/comment/blank-line cleanup for a line from a -cidr file.
-/// Deliberately NOT the same as clean_line(): clean_line splits on '/' to
-/// strip URL paths, which would mangle "192.168.0.0/24" into just
-/// "192.168.0.0" - CIDR notation needs its own, much simpler cleaner.
-fn clean_cidr_line(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() || s.starts_with('#') {
-        None
-    } else {
-        Some(s.to_string())
-    }
-}
-
-/// Resolves the -cidr argument: if it names an existing file, every
-/// non-empty/non-comment line in it is expanded as its own CIDR and the
-/// results concatenated (so a -cidr file can list many ranges, one per
-/// line). Otherwise the argument itself is treated as a single literal
-/// CIDR, e.g. "-cidr 192.168.0.0/24" - exactly like before.
-pub fn resolve_cidr_arg(value: &str) -> Result<Vec<Ipv4Addr>, String> {
-    if Path::new(value).is_file() {
-        let f = std::fs::File::open(value)
-            .map_err(|e| format!("cannot open -cidr file '{}': {}", value, e))?;
-        let mut all = Vec::new();
-        for line in std::io::BufRead::lines(std::io::BufReader::new(f)) {
-            let line = line.map_err(|e| format!("error reading -cidr file '{}': {}", value, e))?;
-            if let Some(cleaned) = clean_cidr_line(&line) {
-                all.extend(expand_cidr(&cleaned)?);
-            }
-        }
-        Ok(all)
-    } else {
-        expand_cidr(value)
-    }
-}
-
 /// Resolves a cleaned host string to zero or more IPv4 addresses.
 /// If the string is already a literal IPv4 address, returns it directly
 /// without touching the network.
@@ -241,7 +251,7 @@ pub fn resolve_all(
     (targets, ip_to_targets, unique_ips)
 }
 
-/// Adds raw IPv4 literals (e.g. from -cidr expansion) as their own targets,
+/// Adds raw IPv4 literals (e.g. from CIDR expansion) as their own targets,
 /// where the display string is just the IP itself.
 pub fn ips_as_targets(ips: Vec<Ipv4Addr>) -> Vec<Target> {
     ips.into_iter()
@@ -272,6 +282,32 @@ mod tests {
         assert_eq!(clean_line("# comment"), None);
         assert_eq!(clean_line(""), None);
         assert_eq!(clean_line("   "), None);
+    }
+
+    #[test]
+    fn test_parse_target() {
+        let host = |s: &str| Some(HostEntry::Host(s.to_string()));
+        let cidr = |s: &str| Some(HostEntry::Cidr(s.to_string()));
+        assert_eq!(parse_target("example.com"), host("example.com"));
+        assert_eq!(parse_target("https://example.com"), host("example.com"));
+        assert_eq!(parse_target("HTTP://example.com/24"), host("example.com"));
+        assert_eq!(parse_target("192.168.1.1"), host("192.168.1.1"));
+        assert_eq!(parse_target("http://192.168.1.1/admin"), host("192.168.1.1"));
+        assert_eq!(parse_target("192.168.1.1/24"), cidr("192.168.1.1/24"));
+        assert_eq!(parse_target("https://192.168.1.1/24"), cidr("192.168.1.1/24"));
+        assert_eq!(parse_target(" 10.0.0.0/30 # lab"), cidr("10.0.0.0/30"));
+        assert_eq!(parse_target("# comment"), None);
+        assert_eq!(parse_target(""), None);
+        assert_eq!(parse_target("\u{feff}example.com"), host("example.com"));
+        assert_eq!(parse_target("\u{feff}10.0.0.0/30"), cidr("10.0.0.0/30"));
+        assert_eq!(parse_target("\u{feff}# comment"), None);
+    }
+
+    #[test]
+    fn test_clean_line_lowercases() {
+        for raw in ["Sub.Example.COM", "HTTPS://SUB.EXAMPLE.COM/Path", "*.Sub.example.com"] {
+            assert_eq!(clean_line(raw).as_deref(), Some("sub.example.com"));
+        }
     }
 
     #[test]

@@ -6,11 +6,10 @@ use std::process::exit;
 /// to match the exact spec (masscan/rustscan-style single-dash flags).
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub list: Option<String>,
+    pub host: Option<String>,
     pub ports: String,
     pub silent: bool,
     pub output: Option<String>,
-    pub cidr: Option<String>,
     // Extras, not in the original spec but explicitly allowed ("parallelism/thread
     // commands are up to you"):
     //
@@ -35,11 +34,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            list: None,
+            host: None,
             ports: "1-1000".to_string(),
             silent: false,
             output: None,
-            cidr: None,
             threads: None,
             rate_pps: 2000,
             timeout_ms: 1500,
@@ -79,26 +77,22 @@ pub fn parse_args() -> Config {
         }
         let flag = strip_dashes(raw);
         match flag {
-            "list" | "l" => {
-                cfg.list = Some(need_value(flag, &args, i));
+            "host" => {
+                cfg.host = Some(need_value(flag, &args, i));
                 i += 1;
             }
-            "ports" | "p" => {
+            "ports" => {
                 cfg.ports = need_value(flag, &args, i);
                 i += 1;
             }
             "silent" => {
                 cfg.silent = true;
             }
-            "o" | "output" => {
+            "output" => {
                 cfg.output = Some(need_value(flag, &args, i));
                 i += 1;
             }
-            "cidr" => {
-                cfg.cidr = Some(need_value(flag, &args, i));
-                i += 1;
-            }
-            "threads" | "t" => {
+            "threads" => {
                 let v = need_value(flag, &args, i);
                 let n: usize = v.parse().unwrap_or_else(|_| {
                     eprintln!("error: invalid -threads value '{}'", v);
@@ -123,7 +117,7 @@ pub fn parse_args() -> Config {
                 });
                 i += 1;
             }
-            "ulimit" | "u" => {
+            "ulimit" => {
                 let v = need_value(flag, &args, i);
                 let n: u64 = v.parse().unwrap_or_else(|_| {
                     eprintln!("error: invalid -ulimit value '{}'", v);
@@ -183,15 +177,14 @@ fn print_help() {
         r#"duelscan - high-throughput port scanner
 
 USAGE:
-    duelscan [-list targets.txt] -ports <spec> [options]
+    duelscan [-host domain|ip|cidr|target.txt] -ports <spec> [options]
     cat targets.txt | duelscan -ports <spec> [options]
 
 OPTIONS:
-    -list <file|host>     Targets: file, single host/IP, or stdin if omitted.
+    -host <target>        Target IP, CIDR, domain, or file path.
     -ports <spec>         "80,443,8080" or "1-65535" or mixed.
-    -cidr <cidr|file>     CIDR range, or a file with one CIDR per line.
     -silent               Only print result lines, no banner/stats.
-    -o <file>             Also write results here.
+    -output <file>        Also write results here.
     -threads <n>          Parallelism (default: 4 SYN mode / 4000 connect-scan).
     -rate <pps>           SYN send rate cap (default: 2000).
     -timeout <ms>         Response/grace timeout, ms (default: 1500).
